@@ -30,12 +30,29 @@ bool PipelineExecutor::TryDebugBlock(int &debug_counter, const InterruptState &i
 }
 #endif
 
-// Pipelines can share a downstream LIMIT. If it stops an outer join's probe early,
-// the match flags cannot distinguish unprobed rows from unmatched rows.
-// Skip the later build-side scan when the LIMIT needs no more input.
-static bool OperatorInputFinished(const PhysicalOperator &op) {
-	return op.op_state->IsInputFinished() ||
-	       (op.IsSink() && op.sink_state->state == SinkFinalizeType::NO_OUTPUT_POSSIBLE);
+bool PipelineExecutor::OperatorInputFinished(const PhysicalOperator &op) const {
+	if (op.op_state->IsInputFinished() ||
+	    (op.IsSink() && op.sink_state->state == SinkFinalizeType::NO_OUTPUT_POSSIBLE)) {
+		return true;
+	}
+	if (op.type != PhysicalOperatorType::CROSS_PRODUCT || !pipeline.source->IsSink()) {
+		return false;
+	}
+
+	// An empty cross product can stop a probe before the join has seen all matches.
+	// Skip only that join's follow-up scan, leaving independent UNION ALL branches intact.
+	for (auto &dependency : pipeline.GetIntraDependencies()) {
+		auto probe = dependency.pipeline.lock();
+		if (!probe || probe->finished_operator.load(std::memory_order_relaxed).get() != &op) {
+			continue;
+		}
+		for (auto &candidate : probe->operators) {
+			if (&candidate.get() == pipeline.source.get()) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 PipelineExecutor::PipelineExecutor(ClientContext &context_p, Pipeline &pipeline_p, optional_idx reserved_batch_index)
