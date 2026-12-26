@@ -186,6 +186,7 @@ private:
 	//! Reports the last source chunk to the progress verifier (if any), once it has been fully processed
 	void SampleProgress();
 
+	bool OperatorInputFinished(const PhysicalOperator &op) const;
 	void FinishProcessing(int32_t operator_idx = -1);
 	void NotifySourceFinished();
 	bool IsFinished() const;
