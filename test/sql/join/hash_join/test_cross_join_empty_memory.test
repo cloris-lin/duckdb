@@ -1,0 +1,47 @@
+# name: test/sql/join/hash_join/test_cross_join_empty_memory.test
+# description: Skipping an empty cross product must release a preceding in-memory hash join before aggregation
+# group: [hash_join]
+
+# This budget assumes 64-bit memory usage, standard vectors and an in-memory database.
+require 64bit
+
+require exact_vector_size 2048
+
+require no_force_storage
+
+require skip_reload
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET temp_directory = '';
+
+# Keep the wide inner join upstream of the empty cross product.
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side,statistics_propagation';
+
+statement ok
+CREATE TABLE t AS SELECT range AS k, repeat('x', 2000) || range AS v FROM range(20000);
+
+statement ok
+CREATE TABLE e (i INTEGER);
+
+statement ok
+SET memory_limit = '120MB';
+
+# The CTE produces n = 0. The later aggregation should fit once the build side is released.
+query II
+WITH s AS MATERIALIZED (
+    SELECT count(b.v) AS n
+    FROM t a JOIN t b USING (k)
+    CROSS JOIN e
+)
+SELECT count(*), max(length(m))
+FROM (
+    SELECT k, max(v) AS m
+    FROM t JOIN s ON k >= n
+    GROUP BY k
+);
+----
+20000	2005
