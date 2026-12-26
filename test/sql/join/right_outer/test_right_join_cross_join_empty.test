@@ -1,0 +1,62 @@
+# name: test/sql/join/right_outer/test_right_join_cross_join_empty.test
+# description: RIGHT JOIN does not emit spurious unmatched rows when a downstream CROSS JOIN has an empty input (#30908)
+# group: [right_outer]
+
+require exact_vector_size 2048
+
+statement ok
+CREATE TABLE empty_tbl (x INTEGER);
+
+query I
+SELECT count(*)
+FROM (
+    SELECT d.id
+    FROM range(4096) f(id)
+    RIGHT JOIN range(2048) d(id) ON f.id = d.id
+    WHERE f.id IS NOT NULL
+       OR error('no match for ' || d.id)::BOOLEAN
+) AS matched
+CROSS JOIN empty_tbl;
+----
+0
+
+query I
+SELECT count(*)
+FROM (
+    SELECT d.id
+    FROM range(4096) f(id)
+    RIGHT JOIN range(2049) d(id) ON f.id = d.id
+    WHERE f.id IS NOT NULL
+       OR error('no match for ' || d.id)::BOOLEAN
+) AS matched
+CROSS JOIN empty_tbl;
+----
+0
+
+statement ok
+INSERT INTO empty_tbl VALUES (1);
+
+query I
+SELECT count(*)
+FROM (
+    SELECT d.id
+    FROM range(4096) f(id)
+    RIGHT JOIN range(2049) d(id) ON f.id = d.id
+    WHERE f.id IS NOT NULL
+       OR error('no match for ' || d.id)::BOOLEAN
+) AS matched
+CROSS JOIN empty_tbl;
+----
+2049
+
+query II
+SELECT count(*), count(fid)
+FROM (
+    SELECT f.id AS fid
+    FROM range(1, 4097) f(id)
+    RIGHT JOIN range(2049) d(id) ON f.id = d.id
+    WHERE f.id IS NOT NULL OR d.id = 0
+) AS matched
+CROSS JOIN empty_tbl;
+----
+2049	2048
