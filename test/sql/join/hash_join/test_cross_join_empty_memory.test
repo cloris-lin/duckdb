@@ -15,6 +15,9 @@ statement ok
 SET threads = 1;
 
 statement ok
+SET debug_force_external = false;
+
+statement ok
 SET temp_directory = '';
 
 # Keep the wide inner join upstream of the empty cross product.
