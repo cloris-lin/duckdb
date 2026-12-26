@@ -200,7 +200,8 @@
     {
       "reason": "The verification adds a second aggregation, which exceeds the memory limit of the test.",
       "paths": [
-        "test/sql/join/hash_join/hash_join_limit_memory.test"
+        "test/sql/join/hash_join/hash_join_limit_memory.test",
+        "test/sql/join/hash_join/test_cross_join_empty_memory.test"
       ]
     }
   ]
