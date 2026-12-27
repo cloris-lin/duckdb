@@ -1,7 +1,7 @@
 name: Count FileHandle reads in the Excel zip reader
 on:
   push:
-    branches: ['verify/xlsx-115-read-calls']
+    branches: ['v1.5.6-v2.0.1-xlsx-probe-115']
 permissions: {}
 jobs:
   probe:
@@ -141,7 +141,7 @@ jobs:
           @contextmanager
           def range_server(data):
               with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-                  server.fixture, server.digest, server.calls = data, SHA(data), []
+                  server.fixture, server.digest, server.calls = data, hashlib.sha256(data).hexdigest(), []
                   th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval":0.04}, daemon=True)
                   th.start()
                   try:
