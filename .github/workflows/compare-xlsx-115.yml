@@ -14,7 +14,7 @@ jobs:
         run: |
           python3 -m venv venv
           venv/bin/python -u - <<'PY'
-          import collections, hashlib, http.server, json, os, re
+          import collections, hashlib, http.server, json, os, re, time
           from contextlib import contextmanager
           import subprocess, sys, tempfile, threading, urllib.request, zipfile
           from pathlib import Path
@@ -145,14 +145,28 @@ jobs:
           def compare_duckdb_excel():
               outdir = Path(tempfile.mkdtemp(prefix="duckdb-excel-115-",dir=str(OUT))).resolve()
               print("Results:",outdir,flush=True)
-              with urllib.request.urlopen(FIXTURE, timeout=45) as r:
-                  data = r.read()
+              for attempt in range(5):
+                  try:
+                      with urllib.request.urlopen(FIXTURE, timeout=45) as r:
+                          data = r.read()
+                      break
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(2 ** attempt)
               if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != "61ebd099381a8555d8cfabd4170df514fb1d0d2c":
                   raise RuntimeError("Expected the exact upstream workbook")
               fixture = outdir/NAME
               fixture.write_bytes(data)
               if len(data) != 39689 or not zipfile.is_zipfile(fixture):
                   raise RuntimeError("Unexpected fixture; compare its size and provenance with #114.")
+              with zipfile.ZipFile(fixture) as zf:
+                  cd_start = zf.start_dir
+                  entry_count = len(zf.infolist())
+              cd_end = data.rfind(b"PK\x05\x06")
+              assert 0 < cd_start < cd_end and cd_end+22 == len(data)
+              assert int.from_bytes(data[cd_end+16:cd_end+20], "little") == cd_start
+              print("ZIP central directory", cd_start, cd_end, "entries", entry_count)
               print("Fixture", len(data), "bytes, sha256", SHA(data), flush=True)
               results = {}
               with tempfile.TemporaryDirectory(prefix="duck115-deps-") as tmp, range_server(data) as server:
@@ -186,6 +200,13 @@ jobs:
                               stats = {fs: {"reads":len(t),"first":t[:4],"trace_sha256":fingerprint(t)}
                                        for fs,t in traces.items()}
                               gets = [x for x in server.calls if x[0]=="GET"]
+                              if gets:
+                                  cd = [(x[3],x[4]) for x in gets if cd_start<=x[3]<cd_end]
+                                  per_range = collections.Counter(cd)
+                                  print("RANGE BREAKDOWN",*key,"central directory starts",len(cd),
+                                        "wholly inside",sum(hi<cd_end for lo,hi in cd),
+                                        "distinct CD ranges",len(per_range),"EOCD starts",sum(x[3]>=cd_end for x in gets),
+                                        "most common",per_range.most_common(2),"min GET",min(x[5] for x in gets),flush=True)
                               if source=="local" and server.calls:
                                   raise RuntimeError("Unexpected HTTP calls in local baseline")
                               if source!="local" and not gets:
