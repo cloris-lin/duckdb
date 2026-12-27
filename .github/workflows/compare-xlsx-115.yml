@@ -28,7 +28,7 @@ jobs:
           CHILD = r'''
           import sys, json
           from pathlib import Path
-          wd, version, target, mode, output = sys.argv[1:]
+          wd, version, target, mode, output, source = sys.argv[1:]
           wd = Path(wd)
           sys.path.insert(0, str(wd / "pkgs"))
           import duckdb
@@ -55,6 +55,13 @@ jobs:
               db.execute("CALL enable_logging(['FileSystem','HTTP'], storage='memory', storage_buffer_size=0)")
           except duckdb.Error:
               db.execute("CALL enable_logging('FileSystem')")
+          if source.startswith("limit-"):
+              limit = int(source.split("-")[1])
+              db.execute(f"SET force_download_threshold = {limit}")
+              actual = db.execute("SELECT current_setting('force_download_threshold')").fetchone()[0]
+              print("force_download_threshold", actual, flush=True)
+              if int(actual) != limit:
+                  raise RuntimeError((limit, actual))
           projection = "count(*)" if mode == "count" else "*"
           cur = db.execute("SELECT " + projection + " FROM read_xlsx(" + sql_string(target) + ")")
           headers = [(d[0],str(d[1])) for d in cur.description]
@@ -157,13 +164,16 @@ jobs:
                                       "--no-cache-dir","--no-deps","--only-binary=:all:","--target",str(wd/"pkgs"),
                                       "duckdb=="+version],check=True,timeout=240)
                       for mode in ("count","full"):
-                          for source in ("local","http"):
+                          sources = ["local", "http"]
+                          if version == "2.0.1":
+                              sources.extend(["limit-39689", "limit-39690"])
+                          for source in sources:
                               key = (version,mode,source)
                               output = outdir/("-".join(key)+".json")
                               server.calls = []
                               target = str(fixture) if source=="local" else f"http://127.0.0.1:{server.server_port}/{NAME}"
                               env = dict(os.environ,NO_PROXY="127.0.0.1,localhost",no_proxy="127.0.0.1,localhost")
-                              subprocess.run([sys.executable,"-I","-c",CHILD,str(wd),version,target,mode,str(output)],
+                              subprocess.run([sys.executable,"-I","-c",CHILD,str(wd),version,target,mode,str(output),source],
                                              check=True,timeout=240,cwd=wd,env=env)
                               obj = json.loads(output.read_text(encoding="utf-8"))
                               obj["server"] = server.calls
@@ -178,7 +188,7 @@ jobs:
                               gets = [x for x in server.calls if x[0]=="GET"]
                               if source=="local" and server.calls:
                                   raise RuntimeError("Unexpected HTTP calls in local baseline")
-                              if source=="http" and not gets:
+                              if source!="local" and not gets:
                                   raise RuntimeError("No server-side GET recorded")
                               if obj["rows"]!=2999:
                                   raise RuntimeError((key,obj["rows"]))
@@ -192,20 +202,28 @@ jobs:
                                   print("Engine",obj["engine"],obj["commit"],obj["platform"],obj["extensions"])
                               print(*key,"rows",obj["rows"],"FS reads by backend",
                                     {name:st["reads"] for name,st in stats.items()} or "not observed",
-                                    "server",obj["server_summary"] if source=="http" else "-",
+                                    "server",obj["server_summary"] if source!="local" else "-",
                                     "DuckDB HTTP log",obj["http"],flush=True)
               rows = [o["values"] for k,o in results.items() if k[1]=="full"]
-              if len(rows)!=4 or len({fingerprint(o) for o in rows}) != 1 or not all(o==rows[0] for o in rows):
+              if len(rows)!=6 or len({fingerprint(o) for o in rows}) != 1 or not all(o==rows[0] for o in rows):
                   raise RuntimeError("Full-row mismatch; inspect individual JSON files before drawing conclusions.")
               print("All 2,999 rows match across versions and sources. SHA-256", fingerprint(rows[0]))
               if len({fingerprint(r["schema"]) for r in results.values() if r["query"]=="full"}) != 1:
                   raise RuntimeError("Column names/types differ across versions or sources")
-              print("All four full scans returned matching column names and types.")
+              print("All six full scans returned matching column names and types.")
               for source in ("local","http"):
                   pair = [results[(v,"count",source)] for v in VERSIONS]
                   print(source, "READ traces", [o["fs_summary"] or "not observed" for o in pair])
-              if len(results)!=8:
-                  raise RuntimeError("Expected all eight query runs")
+              for mode in ("count","full"):
+                  for source in ("limit-39689","limit-39690"):
+                      run=results[("2.0.1",mode,source)]
+                      if source=="limit-39689" and run["server_summary"]!=results[("2.0.1",mode,"http")]["server_summary"]:
+                          raise RuntimeError("Threshold equal to file size differed from default")
+                      if source=="limit-39690" and run["server_summary"]["range_GET"]!=0:
+                          raise RuntimeError("Expected a full download")
+                      print("Control",mode,source,run["server_summary"],run["rows_sha256"])
+              if len(results)!=12:
+                  raise RuntimeError("Expected all twelve query runs")
               manifest = {"fixture":FIXTURE,"sha256":SHA(data),"runs":[
                   {k:v for k,v in obj.items() if k not in ("values","filesystem","server")} for obj in results.values()]}
               (outdir/"summary.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False),encoding="utf-8")
