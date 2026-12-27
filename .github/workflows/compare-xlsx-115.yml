@@ -1,4 +1,4 @@
-name: Compare read_xlsx on DuckDB 1.5.6 and 2.0.1
+name: Compare read_xlsx READs and GETs with external cache on and off
 on:
   push:
     branches: ['v1.5.6-v2.0.1-xlsx-115']
@@ -20,7 +20,7 @@ jobs:
           from pathlib import Path
           OUT = Path(tempfile.mkdtemp(prefix="pr-check-", dir="/content" if Path("/content").is_dir() else None))
           print("Results", OUT, flush=True)
-          VERSIONS = ("1.5.6", "2.0.1")
+          VERSIONS = ("1.5.6", "2.0.0", "2.0.1")
           NAME = "2x3000.xlsx"
           FIXTURE = "https://raw.githubusercontent.com/duckdb/duckdb-excel/253b1666aeb59329d13f1e1ae4547a0d6111db8e/test/data/xlsx/" + NAME
           SHA = lambda b: hashlib.sha256(b).hexdigest()
@@ -55,6 +55,11 @@ jobs:
               db.execute("CALL enable_logging(['FileSystem','HTTP'], storage='memory', storage_buffer_size=0)")
           except duckdb.Error:
               db.execute("CALL enable_logging('FileSystem')")
+          if source in ("cache-on", "cache-off"):
+              db.execute("SET enable_external_file_cache = " + ("true" if source == "cache-on" else "false"))
+          enabled = db.execute("SELECT current_setting('enable_external_file_cache')").fetchone()[0]
+          if source in ("cache-on", "cache-off") and enabled != (source == "cache-on"):
+              raise RuntimeError((source, enabled))
           if source.startswith("limit-"):
               limit = int(source.split("-")[1])
               db.execute(f"SET force_download_threshold = {limit}")
@@ -77,7 +82,7 @@ jobs:
               http = []
           db.close()
           result = dict(engine=release, commit=commit, platform=platform, extensions=dict(ext),
-                        query=mode, url=target, rows=rows, schema=headers,
+                        query=mode, url=target, rows=rows, schema=headers, cache=enabled,
                         values=values, filesystem=fs, http=dict(http))
           Path(output).write_text(json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8")
           '''
@@ -178,7 +183,7 @@ jobs:
                                       "--no-cache-dir","--no-deps","--only-binary=:all:","--target",str(wd/"pkgs"),
                                       "duckdb=="+version],check=True,timeout=240)
                       for mode in ("count","full"):
-                          sources = ["local", "http"]
+                          sources = ["local", "http", "cache-on", "cache-off"]
                           if version == "2.0.1":
                               sources.extend(["limit-39689", "limit-39690"])
                           for source in sources:
@@ -213,6 +218,12 @@ jobs:
                                   raise RuntimeError("No server-side GET recorded")
                               if obj["rows"]!=2999:
                                   raise RuntimeError((key,obj["rows"]))
+                              backend = "LocalFileSystem" if source=="local" else "HTTPFileSystem"
+                              if set(traces) != {backend} or not traces[backend]:
+                                  raise RuntimeError((key,stats))
+                              lengths = [size for pos,size in traces[backend]]
+                              obj["sizes_sha256"] = fingerprint(lengths)
+                              obj["ranges_sha256"] = fingerprint([(x[3],x[4]) for x in gets])
                               obj["fs_summary"] = stats
                               obj["server_summary"] = dict(GET=len(gets),range_GET=sum(x[2]==206 for x in gets),
                                   HEAD=sum(x[0]=="HEAD" for x in server.calls),bytes_sent=sum(x[-1] for x in gets),
@@ -226,12 +237,12 @@ jobs:
                                     "server",obj["server_summary"] if source!="local" else "-",
                                     "DuckDB HTTP log",obj["http"],flush=True)
               rows = [o["values"] for k,o in results.items() if k[1]=="full"]
-              if len(rows)!=6 or len({fingerprint(o) for o in rows}) != 1 or not all(o==rows[0] for o in rows):
+              if len(rows)!=14 or len({fingerprint(o) for o in rows}) != 1 or not all(o==rows[0] for o in rows):
                   raise RuntimeError("Full-row mismatch; inspect individual JSON files before drawing conclusions.")
               print("All 2,999 rows match across versions and sources. SHA-256", fingerprint(rows[0]))
               if len({fingerprint(r["schema"]) for r in results.values() if r["query"]=="full"}) != 1:
                   raise RuntimeError("Column names/types differ across versions or sources")
-              print("All six full scans returned matching column names and types.")
+              print("All 14 full scans returned matching column names and types.")
               for source in ("local","http"):
                   pair = [results[(v,"count",source)] for v in VERSIONS]
                   print(source, "READ traces", [o["fs_summary"] or "not observed" for o in pair])
@@ -243,12 +254,30 @@ jobs:
                       if source=="limit-39690" and run["server_summary"]["range_GET"]!=0:
                           raise RuntimeError("Expected a full download")
                       print("Control",mode,source,run["server_summary"],run["rows_sha256"])
-              if len(results)!=12:
-                  raise RuntimeError("Expected all twelve query runs")
+              if len(results)!=28:
+                  raise RuntimeError("Expected all 28 query runs")
+              print("VERSION MODE SOURCE CACHE LOGGED_READS GET RANGE_GET HEAD GET_BYTES READ_SIZES_MATCH_LOCAL GET_RANGES_MATCH_DEFAULT")
+              for (v, mode, src), obj in results.items():
+                  h = obj["server_summary"]
+                  reads = sum(t["reads"] for t in obj["fs_summary"].values())
+                  print("RESULT",v,mode,src,obj["cache"],reads,h["GET"],h["range_GET"],h["HEAD"],h["bytes_sent"],
+                        obj["sizes_sha256"]==results[v,mode,"local"]["sizes_sha256"],
+                        obj["ranges_sha256"]==results[v,mode,"http"]["ranges_sha256"] if src!="local" else "-")
+              print("Both digests compare ordered sequences. FileSystem READs are logged events, not a direct function-entry count.")
               manifest = {"fixture":FIXTURE,"sha256":SHA(data),"runs":[
                   {k:v for k,v in obj.items() if k not in ("values","filesystem","server")} for obj in results.values()]}
               (outdir/"summary.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False),encoding="utf-8")
               return outdir
 
-          compare_duckdb_excel()
+          dest = compare_duckdb_excel()
+          Path("results").mkdir()
+          for f in dest.glob("*.json"):
+              (Path("results")/f.name).write_bytes(f.read_bytes())
           PY
+      - name: Save traces for the public fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: read-xlsx-traces
+          path: results/*.json
+          if-no-files-found: error
+          retention-days: 14
