@@ -1,0 +1,224 @@
+name: Compare read_xlsx on DuckDB 1.5.6 and 2.0.1
+on:
+  push:
+    branches: ['v1.5.6-v2.0.1-xlsx-115']
+permissions: {}
+jobs:
+  compare:
+    if: github.repository == 'cloris-lin/duckdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Compare local and HTTP scans of the same workbook
+        shell: bash
+        run: |
+          python3 -m venv venv
+          venv/bin/python -u - <<'PY'
+          import collections, hashlib, http.server, json, os, re, platform, traceback
+          import xml.etree.ElementTree as ET
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from contextlib import contextmanager
+          import subprocess, sys, tempfile, threading, urllib.request, zipfile
+          from pathlib import Path
+          OUT = Path(tempfile.mkdtemp(prefix="pr-check-", dir="/content" if Path("/content").is_dir() else None))
+          CACHE = OUT.parent / "pr-check-tool-cache"
+          CACHE.mkdir(exist_ok=True)
+          print("Results", OUT, flush=True)
+          VERSIONS = ("1.5.6", "2.0.1")
+          NAME = "2x3000.xlsx"
+          FIXTURE = "https://raw.githubusercontent.com/duckdb/duckdb-excel/253b1666aeb59329d13f1e1ae4547a0d6111db8e/test/data/xlsx/" + NAME
+          SHA = lambda b: hashlib.sha256(b).hexdigest()
+          # Launch a clean child interpreter per query, even in an existing DuckDB notebook.
+          CHILD = r'''
+          import sys, json, gzip, urllib.request
+          from pathlib import Path
+          wd, version, target, mode, output = sys.argv[1:]
+          wd = Path(wd)
+          sys.path.insert(0, str(wd / "pkgs"))
+          import duckdb
+          if duckdb.__version__ != version:
+              raise RuntimeError((version, duckdb.__version__, duckdb.__file__))
+          db = duckdb.connect(":memory:")
+          release, commit = db.execute("SELECT library_version, source_id FROM pragma_version()").fetchone()
+          if release.lstrip("v") != version:
+              raise RuntimeError((release, version))
+          platform = db.execute("PRAGMA platform").fetchone()[0]
+          def sql_string(x):
+              return "'" + str(x).replace("'", "''") + "'"
+          for name in ("httpfs", "excel"):
+              dest = wd / (name + ".duckdb_extension")
+              if not dest.is_file():
+                  url = f"https://extensions.duckdb.org/v{version}/{platform}/{dest.name}.gz"
+                  with urllib.request.urlopen(url, timeout=60) as resp:
+                      raw = resp.read()
+                  payload = gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw
+                  dest.write_bytes(payload)
+              db.execute("LOAD " + sql_string(dest))
+          ext = db.execute("""SELECT extension_name, extension_version
+                              FROM duckdb_extensions()
+                              WHERE extension_name IN ('httpfs','excel') AND loaded
+                              ORDER BY 1""").fetchall()
+          if len(ext) != 2:
+              raise RuntimeError(ext)
+          try:
+              db.execute("CALL enable_logging(['FileSystem','HTTP'], storage='memory', storage_buffer_size=0)")
+          except duckdb.Error:
+              db.execute("CALL enable_logging('FileSystem')")
+          projection = "count(*)" if mode == "count" else "*"
+          cur = db.execute("SELECT " + projection + " FROM read_xlsx(" + sql_string(target) + ")")
+          headers = [(d[0],str(d[1])) for d in cur.description]
+          values = cur.fetchall()
+          rows = values[0][0] if mode == "count" else len(values)
+          fs = db.execute("""SELECT fs, path, op, "pos", "bytes"
+                             FROM duckdb_logs_parsed('FileSystem')
+                             WHERE path LIKE '%2x3000.xlsx%'""").fetchall()
+          try:
+              http = db.execute("""SELECT request.type, count(*) FROM duckdb_logs_parsed('HTTP')
+                                   GROUP BY 1""").fetchall()
+          except duckdb.Error:
+              http = []
+          db.close()
+          result = dict(engine=release, commit=commit, platform=platform, extensions=dict(ext),
+                        query=mode, url=target, rows=rows, schema=headers,
+                        values=values, filesystem=fs, http=dict(http))
+          Path(output).write_text(json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8")
+          '''
+          class Handler(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              disable_nagle_algorithm = True
+              def log_message(self,*args):
+                  pass
+              def do_HEAD(self):
+                  self.serve(False)
+              def do_GET(self):
+                  self.serve(True)
+              def serve(self,send):
+                  if self.path != "/" + NAME:
+                      self.send_error(404)
+                      return
+                  b = self.server.fixture
+                  n = len(b)
+                  raw = self.headers.get("Range")
+                  lo, hi = 0, n-1
+                  if raw and send:
+                      m = re.fullmatch(r"bytes=(\d*)-(\d*)", raw.strip(), re.I)
+                      if not m or not any(m.groups()):
+                          self.send_error(400)
+                          return
+                      a,z = m.groups()
+                      if a:
+                          lo = int(a)
+                          if z:
+                              hi = min(int(z),n-1)
+                      else:
+                          lo = max(0,n-int(z))
+                      if lo > hi or lo >= n:
+                          self.send_response(416)
+                          self.send_header("Content-Range",f"bytes */{n}")
+                          self.send_header("Content-Length","0")
+                          self.end_headers()
+                          return
+                  code = 206 if raw and send else 200
+                  self.server.calls.append((self.command, raw, code, lo, hi, hi-lo+1 if send else 0))
+                  self.send_response(code)
+                  self.send_header("Accept-Ranges","bytes")
+                  self.send_header("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                  self.send_header("Content-Length",str(hi-lo+1))
+                  self.send_header("ETag",'"' + self.server.digest + '"')
+                  self.send_header("Last-Modified","Sun, 01 Jan 2023 00:00:00 GMT")
+                  if code==206:
+                      self.send_header("Content-Range",f"bytes {lo}-{hi}/{n}")
+                  self.end_headers()
+                  if send:
+                      self.wfile.write(b[lo:hi+1])
+          @contextmanager
+          def range_server(data):
+              with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                  server.fixture, server.digest, server.calls = data, SHA(data), []
+                  th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval":0.04}, daemon=True)
+                  th.start()
+                  try:
+                      yield server
+                  finally:
+                      server.shutdown()
+                      th.join()
+          def fingerprint(obj):
+              return SHA(json.dumps(obj,default=str,ensure_ascii=False,separators=(",",":")).encode())
+          def compare_duckdb_excel():
+              outdir = Path(tempfile.mkdtemp(prefix="duckdb-excel-115-",dir=str(OUT))).resolve()
+              print("Results:",outdir,flush=True)
+              with urllib.request.urlopen(FIXTURE, timeout=45) as r:
+                  data = r.read()
+              if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != "61ebd099381a8555d8cfabd4170df514fb1d0d2c":
+                  raise RuntimeError("Expected the exact upstream workbook")
+              fixture = outdir/NAME
+              fixture.write_bytes(data)
+              if len(data) != 39689 or not zipfile.is_zipfile(fixture):
+                  raise RuntimeError("Unexpected fixture; compare its size and provenance with #114.")
+              print("Fixture", len(data), "bytes, sha256", SHA(data), flush=True)
+              results = {}
+              with tempfile.TemporaryDirectory(prefix="duck115-deps-") as tmp, range_server(data) as server:
+                  for version in VERSIONS:
+                      wd = Path(tmp)/version
+                      wd.mkdir()
+                      print("Installing isolated DuckDB",version,flush=True)
+                      subprocess.run([sys.executable,"-m","pip","install","-q","--disable-pip-version-check",
+                                      "--no-cache-dir","--no-deps","--only-binary=:all:","--target",str(wd/"pkgs"),
+                                      "duckdb=="+version],check=True,timeout=240)
+                      for mode in ("count","full"):
+                          for source in ("local","http"):
+                              key = (version,mode,source)
+                              output = outdir/("-".join(key)+".json")
+                              server.calls = []
+                              target = str(fixture) if source=="local" else f"http://127.0.0.1:{server.server_port}/{NAME}"
+                              env = dict(os.environ,NO_PROXY="127.0.0.1,localhost",no_proxy="127.0.0.1,localhost")
+                              subprocess.run([sys.executable,"-I","-c",CHILD,str(wd),version,target,mode,str(output)],
+                                             check=True,timeout=240,cwd=wd,env=env)
+                              obj = json.loads(output.read_text(encoding="utf-8"))
+                              obj["server"] = server.calls
+                              obj["fixture_sha256"] = SHA(data)
+                              obj["rows_sha256"] = fingerprint(obj["values"])
+                              traces = collections.defaultdict(list)
+                              for fs,path,op,pos,size in obj["filesystem"]:
+                                  if str(op).upper()=="READ":
+                                      traces[str(fs)].append((pos,size))
+                              stats = {fs: {"reads":len(t),"first":t[:4],"trace_sha256":fingerprint(t)}
+                                       for fs,t in traces.items()}
+                              gets = [x for x in server.calls if x[0]=="GET"]
+                              if source=="local" and server.calls:
+                                  raise RuntimeError("Unexpected HTTP calls in local baseline")
+                              if source=="http" and not gets:
+                                  raise RuntimeError("No server-side GET recorded")
+                              if obj["rows"]!=2999:
+                                  raise RuntimeError((key,obj["rows"]))
+                              obj["fs_summary"] = stats
+                              obj["server_summary"] = dict(GET=len(gets),range_GET=sum(x[2]==206 for x in gets),
+                                  HEAD=sum(x[0]=="HEAD" for x in server.calls),bytes_sent=sum(x[-1] for x in gets),
+                                  first_ranges=[x[1] for x in gets[:4]])
+                              output.write_text(json.dumps(obj,ensure_ascii=False),encoding="utf-8")
+                              results[key]=obj
+                              if mode=="count" and source=="local":
+                                  print("Engine",obj["engine"],obj["commit"],obj["platform"],obj["extensions"])
+                              print(*key,"rows",obj["rows"],"FS reads by backend",
+                                    {name:st["reads"] for name,st in stats.items()} or "not observed",
+                                    "server",obj["server_summary"] if source=="http" else "-",
+                                    "DuckDB HTTP log",obj["http"],flush=True)
+              rows = [o["values"] for k,o in results.items() if k[1]=="full"]
+              if len(rows)!=4 or len({fingerprint(o) for o in rows}) != 1 or not all(o==rows[0] for o in rows):
+                  raise RuntimeError("Full-row mismatch; inspect individual JSON files before drawing conclusions.")
+              print("All 2,999 rows match across versions and sources. SHA-256", fingerprint(rows[0]))
+              if len({fingerprint(r["schema"]) for r in results.values() if r["query"]=="full"}) != 1:
+                  raise RuntimeError("Column names/types differ across versions or sources")
+              print("All four full scans returned matching column names and types.")
+              for source in ("local","http"):
+                  pair = [results[(v,"count",source)] for v in VERSIONS]
+                  print(source, "READ traces", [o["fs_summary"] or "not observed" for o in pair])
+              if len(results)!=8:
+                  raise RuntimeError("Expected all eight query runs")
+              manifest = {"fixture":FIXTURE,"sha256":SHA(data),"runs":[
+                  {k:v for k,v in obj.items() if k not in ("values","filesystem","server")} for obj in results.values()]}
+              (outdir/"summary.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False),encoding="utf-8")
+              return outdir
+
+          compare_duckdb_excel()
+          PY
