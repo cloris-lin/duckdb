@@ -14,15 +14,11 @@ jobs:
         run: |
           python3 -m venv venv
           venv/bin/python -u - <<'PY'
-          import collections, hashlib, http.server, json, os, re, platform, traceback
-          import xml.etree.ElementTree as ET
-          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import collections, hashlib, http.server, json, os, re
           from contextlib import contextmanager
           import subprocess, sys, tempfile, threading, urllib.request, zipfile
           from pathlib import Path
           OUT = Path(tempfile.mkdtemp(prefix="pr-check-", dir="/content" if Path("/content").is_dir() else None))
-          CACHE = OUT.parent / "pr-check-tool-cache"
-          CACHE.mkdir(exist_ok=True)
           print("Results", OUT, flush=True)
           VERSIONS = ("1.5.6", "2.0.1")
           NAME = "2x3000.xlsx"
@@ -30,7 +26,7 @@ jobs:
           SHA = lambda b: hashlib.sha256(b).hexdigest()
           # Launch a clean child interpreter per query, even in an existing DuckDB notebook.
           CHILD = r'''
-          import sys, json, gzip, urllib.request
+          import sys, json
           from pathlib import Path
           wd, version, target, mode, output = sys.argv[1:]
           wd = Path(wd)
@@ -45,15 +41,10 @@ jobs:
           platform = db.execute("PRAGMA platform").fetchone()[0]
           def sql_string(x):
               return "'" + str(x).replace("'", "''") + "'"
+          print("DuckDB", release, platform, flush=True)
           for name in ("httpfs", "excel"):
-              dest = wd / (name + ".duckdb_extension")
-              if not dest.is_file():
-                  url = f"https://extensions.duckdb.org/v{version}/{platform}/{dest.name}.gz"
-                  with urllib.request.urlopen(url, timeout=60) as resp:
-                      raw = resp.read()
-                  payload = gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw
-                  dest.write_bytes(payload)
-              db.execute("LOAD " + sql_string(dest))
+              db.execute("INSTALL "+name)
+              db.execute("LOAD "+name)
           ext = db.execute("""SELECT extension_name, extension_version
                               FROM duckdb_extensions()
                               WHERE extension_name IN ('httpfs','excel') AND loaded
