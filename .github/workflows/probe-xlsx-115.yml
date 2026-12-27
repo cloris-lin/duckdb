@@ -1,0 +1,230 @@
+name: Count FileHandle reads in the Excel zip reader
+on:
+  push:
+    branches: ['verify/xlsx-115-read-calls']
+permissions: {}
+jobs:
+  probe:
+    if: github.repository == 'cloris-lin/duckdb'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '1.5.6'
+            duck: 069cc9f9b5be802405797faecc284961b07c70ef
+            excel: f4c72b5ef04a03b3a78a95b5a2ee94ba93e3178d
+          - version: '2.0.1'
+            duck: 8d78114e90a53823803660bf821f6073ac87da8c
+            excel: 81bb84b115b97cc4edec4827714cac80da0127e1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    env:
+      VER: ${{ matrix.version }}
+      DUCK: ${{ matrix.duck }}
+      EXCEL: ${{ matrix.excel }}
+    steps:
+      - name: Prepare matched upstream versions and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          get_source() {
+            mkdir -p "$3"
+            curl -fsSL --retry 4 "https://codeload.github.com/$1/tar.gz/$2" -o "$3.tar.gz"
+            tar xf "$3.tar.gz" --strip-components=1 -C "$3"
+          }
+          get_source duckdb/duckdb "$DUCK" duck
+          get_source duckdb/duckdb-excel "$EXCEL" excel
+          get_source zlib-ng/minizip-ng fe5fedc365f7824ada0cf9a84fb79b30d5fc97a8 mz
+          python3 -m venv env
+          env/bin/pip install -q --only-binary=:all: --no-deps duckdb=="$VER" ninja
+          export PATH="$PWD/env/bin:$PATH"
+          cmake -S mz -B mzb -G Ninja -DCMAKE_INSTALL_PREFIX="$PWD/prefix" -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DMZ_LIB_SUFFIX=-ng -DMZ_FETCH_LIBS=OFF -DMZ_ZLIB=ON -DMZ_BZIP2=OFF -DMZ_LZMA=OFF -DMZ_ZSTD=OFF -DMZ_PKCRYPT=OFF -DMZ_WZAES=OFF -DMZ_OPENSSL=OFF -DMZ_LIBBSD=OFF -DMZ_ICONV=OFF
+          cmake --build mzb --target install -j 3
+      - name: Build only the Excel extension with a measured call site
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/env/bin:$PATH"
+          export CPLUS_INCLUDE_PATH="$PWD/prefix/include"
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path("excel/src/excel/xlsx/zip_file.cpp")
+          s=src.read_text()
+          old='return self.handle->Read(buf, size);'
+          assert s.count(old)==1
+          new=r'''const auto n = self.handle->Read(buf, size);
+              const auto saved = errno;
+              std::fprintf(stderr, "XLSX_READ %d %lld\n", static_cast<int>(size), static_cast<long long>(n));
+              errno = saved;
+              return static_cast<int32_t>(n);'''
+          src.write_text('#include <cstdio>\n#include <cerrno>\n'+s.replace(old,new))
+          PY
+          cmake -S duck -B build -G Ninja -DBUILD_EXTENSIONS_ONLY=ON -DEXTENSION_STATIC_BUILD=OFF -DDUCKDB_EXTENSION_CONFIGS="$PWD/excel/extension_config.cmake" -DOVERRIDE_GIT_DESCRIBE="v$VER" -DDUCKDB_EXPLICIT_PLATFORM=linux_amd64 -DCMAKE_PREFIX_PATH="$PWD/prefix" -DCMAKE_BUILD_TYPE=Release
+          build_excel() {
+            cmake --build build --target excel_loadable_extension -j 2
+            mkdir -p "out/$1"
+            cp build/extension/excel/excel.duckdb_extension "out/$1/"
+          }
+          build_excel instrumented
+          if [[ "$VER" == "2.0.1" ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          src=Path("excel/src/excel/xlsx/zip_file.cpp")
+          s=src.read_text()
+          old="auto file = self.fs->OpenFile(path, flags);"
+          assert s.count(old)==1
+          src.write_text(s.replace(old,'''if (flags.OpenForReading() && !flags.OpenForWriting() && !flags.OpenForAppending() && !(mode & MZ_OPEN_MODE_CREATE)) {
+                      flags.SetCachingMode(CachingMode::CACHE_REMOTE_ONLY);
+                  }
+                  '''+old))
+          PY
+            build_excel remote-cache
+          fi
+      - name: Compare against the released extension using the same local Range server
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > probe.py <<'PY'
+          import hashlib, http.server, json, os, re, subprocess, sys, threading
+          from contextlib import contextmanager
+          from pathlib import Path
+          NAME = "2x3000.xlsx"
+          class Handler(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              disable_nagle_algorithm = True
+              def log_message(self,*args):
+                  pass
+              def do_HEAD(self):
+                  self.serve(False)
+              def do_GET(self):
+                  self.serve(True)
+              def serve(self,send):
+                  if self.path != "/" + NAME:
+                      self.send_error(404)
+                      return
+                  b = self.server.fixture
+                  n = len(b)
+                  raw = self.headers.get("Range")
+                  lo, hi = 0, n-1
+                  if raw and send:
+                      m = re.fullmatch(r"bytes=(\d*)-(\d*)", raw.strip(), re.I)
+                      if not m or not any(m.groups()):
+                          self.send_error(400)
+                          return
+                      a,z = m.groups()
+                      if a:
+                          lo = int(a)
+                          if z:
+                              hi = min(int(z),n-1)
+                      else:
+                          lo = max(0,n-int(z))
+                      if lo > hi or lo >= n:
+                          self.send_response(416)
+                          self.send_header("Content-Range",f"bytes */{n}")
+                          self.send_header("Content-Length","0")
+                          self.end_headers()
+                          return
+                  code = 206 if raw and send else 200
+                  self.server.calls.append((self.command, raw, code, lo, hi, hi-lo+1 if send else 0))
+                  self.send_response(code)
+                  self.send_header("Accept-Ranges","bytes")
+                  self.send_header("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                  self.send_header("Content-Length",str(hi-lo+1))
+                  if self.server.validators:
+                      self.send_header("ETag",'"' + self.server.digest + '"')
+                      self.send_header("Last-Modified","Sun, 01 Jan 2023 00:00:00 GMT")
+                  if code==206:
+                      self.send_header("Content-Range",f"bytes {lo}-{hi}/{n}")
+                  self.end_headers()
+                  if send:
+                      self.wfile.write(b[lo:hi+1])
+          @contextmanager
+          def range_server(data):
+              with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                  server.fixture, server.digest, server.calls = data, SHA(data), []
+                  th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval":0.04}, daemon=True)
+                  th.start()
+                  try:
+                      yield server
+                  finally:
+                      server.shutdown()
+                      th.join()
+
+          def child():
+              sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)
+              import _duckdb, duckdb
+              tag, build, url, mode, val, output = sys.argv[1:]
+              assert duckdb.__version__ == tag
+              # Use an isolated, in-memory dev connection for our own local extension build.
+              dev = build != "wheel"
+              db = duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"} if dev else {})
+              db.execute("install httpfs; load httpfs")
+              if dev:
+                  file = Path("out",build,"excel.duckdb_extension").resolve(strict=True)
+                  db.execute("LOAD '"+str(file).replace("'","''")+"'")
+              else:
+                  db.execute("install excel; load excel")
+              db.execute("SET enable_external_file_cache = " + ("true" if val == "on" else "false"))
+              assert db.execute("select current_setting('enable_external_file_cache')").fetchone()[0] == (val == "on")
+              db.execute("CALL enable_logging('FileSystem')")
+              sql="select " + ("count(*)" if mode=="count" else "*") + " from read_xlsx('" + url.replace("'","''") + "')"
+              cur=db.execute(sql)
+              schema = [(d[0],str(d[1])) for d in cur.description]
+              values=cur.fetchall()
+              assert (values[0][0] if mode=="count" else len(values))==2999
+              reads=db.execute("""select fs,count(*) from duckdb_logs_parsed('FileSystem') where path like '%2x3000.xlsx%' and upper(op)='READ' group by fs""").fetchall()
+              db.close()
+              Path(output).write_text(json.dumps([schema,values,reads],default=str))
+
+          def run():
+              data = Path("excel/test/data/xlsx",NAME).read_bytes()
+              assert hashlib.sha256(data).hexdigest() == "13893835dce03ddbc3d5bdc446df8d94cffff3e3023ba7d8606857e771107471"
+              version = os.environ["VER"]
+              variants = ["wheel","instrumented"] + (["remote-cache"] if version=="2.0.1" else [])
+              results = {}
+              folder = Path("trace")
+              folder.mkdir(exist_ok=True)
+              with range_server(data) as server:
+                  for mode in ["count","full"]:
+                      for src in ["local","validators","no-validators"]:
+                          url = str(Path("excel/test/data/xlsx",NAME).resolve()) if src=="local" else f"http://127.0.0.1:{server.server_port}/{NAME}"
+                          for cache in (["on"] if src=="local" else ["on","off"]):
+                              key = f"{version}-{mode}-{src}-{cache}"
+                              baseline = None
+                              for build in variants:
+                                  server.validators = src=="validators"
+                                  server.calls = []
+                                  outfile = folder / (key+"-"+build+".json")
+                                  proc = subprocess.run([sys.executable,"-I",__file__,version,build,url,mode,cache,str(outfile)],capture_output=True,text=True,timeout=140)
+                                  if proc.returncode:
+                                      print(proc.stderr[-2200:])
+                                      raise RuntimeError((key,build,proc.returncode))
+                                  calls = [(int(a),int(b)) for a,b in re.findall(r"^XLSX_READ ([0-9]+) (-?[0-9]+)$",proc.stderr,re.M)]
+                                  if build!="wheel": assert calls, (key,build)
+                                  schema,values,fs = json.loads(outfile.read_text())
+                                  rng=[(v[3],v[4]) for v in server.calls if v[0]=="GET"]
+                                  assert bool(rng) == (src!="local")
+                                  if baseline is None: baseline=(schema,values,rng)
+                                  assert (schema,values) == baseline[:2]
+                                  if build=="instrumented": assert rng == baseline[2], (key,"mismatched ranges")
+                                  if mode=="full":
+                                      assert hashlib.sha256(json.dumps(values,default=str,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()=="dbeb37ea7395b317783d4a89319e95236a008834f496a93ecd30e61c9f8b707f"
+                                  row = dict(direct=len(calls) if calls else None, short=sum(a!=b for a,b in calls), filesystem=dict(fs), gets=len(rng), head=sum(v[0]=="HEAD" for v in server.calls), served=sum(v[-1] for v in server.calls))
+                                  print("MEASURE",key,build,row,flush=True)
+                                  results[key+"-"+build]=row
+                                  outfile.write_text(json.dumps(dict(summary=row, calls=calls, ranges=rng)))
+              print("Matched all query results against wheel; matched all unmodified reader GET sequences",len(results))
+
+          if len(sys.argv)>1:
+              child()
+          else:
+              run()
+          PY
+          env/bin/python -u probe.py
+      - name: Save call sizes and GET ranges
+        uses: actions/upload-artifact@v4
+        with:
+          name: excel-filehandle-${{ matrix.version }}
+          path: trace/*.json
+          if-no-files-found: error
+          retention-days: 14
